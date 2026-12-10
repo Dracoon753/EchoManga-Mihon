@@ -54,9 +54,15 @@ jobs:
           cp -R "../$PROJECT_DIR/echomanga-extension/src/es/echomanga" src/es/echomanga
           test -f src/es/echomanga/build.gradle.kts
 
+ 
+      - name: Fix code formatting
+        working-directory: upstream
+        run: ./gradlew :src:es:echomanga:spotlessApply --no-daemon
+
       - name: Build debug APK
         working-directory: upstream
         run: ./gradlew :src:es:echomanga:assembleDebug --no-daemon
+
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
