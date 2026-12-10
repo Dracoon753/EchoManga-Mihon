@@ -1,0 +1,67 @@
+name: Build EchoManga extension
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'EchoManga-Mihon-ci.zip'
+      - '.github/workflows/build-echomanga.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Extract project package
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f EchoManga-Mihon-ci.zip
+          mkdir -p package
+          unzip -q EchoManga-Mihon-ci.zip -d package
+          PROJECT_DIR="package/EchoManga-Mihon-ci"
+          test -f "$PROJECT_DIR/echomanga-extension/src/es/echomanga/build.gradle.kts"
+          test -f "$PROJECT_DIR/echomanga-extension/src/es/echomanga/src/eu/kanade/tachiyomi/extension/es/echomanga/EchoManga.kt"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Check out Keiyoushi extension framework
+        uses: actions/checkout@v4
+        with:
+          repository: keiyoushi/extensions-source
+          ref: main
+          path: upstream
+
+      - name: Install Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: upstream/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Add EchoManga module to framework
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src/es
+          rm -rf src/es/echomanga
+          cp -R "../$PROJECT_DIR/echomanga-extension/src/es/echomanga" src/es/echomanga
+          test -f src/es/echomanga/build.gradle.kts
+
+      - name: Build debug APK
+        working-directory: upstream
+        run: ./gradlew :src:es:echomanga:assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: EchoManga-debug-apk
+          path: upstream/src/es/echomanga/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
