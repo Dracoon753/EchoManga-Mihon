@@ -108,8 +108,12 @@ abstract class EchoManga : KeiSource() {
         return SMangaUpdate(updatedManga, updatedChapters)
     }
 
+    override fun getChapterUrl(chapter: SChapter): String = chapterReaderUrl(chapter.url)
+
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val chapterUrl = absoluteUrl(chapter.url)
+        // Mihon can retain chapter URLs created by older extension versions.
+        // Normalize those saved /manga/.../... routes before opening the reader.
+        val chapterUrl = chapterReaderUrl(chapter.url)
 
         // Prefer the site's rendered reader. The static HTML request is only a
         // fallback, avoiding a second full chapter load on the normal path.
@@ -182,7 +186,13 @@ abstract class EchoManga : KeiSource() {
                         return@evaluateJs
                     }
                     if (state.path.isNotBlank() && !state.path.startsWith("/leer/")) {
-                        reject(IOException("EchoManga: la dirección del capítulo terminó fuera del lector (/leer/). Actualiza la lista de capítulos y vuelve a intentarlo."))
+                        reject(
+                            IOException(
+                                "EchoManga: la página terminó fuera del lector. " +
+                                    "Ruta recibida: ${state.path}. " +
+                                    "Ruta solicitada: ${chapterUrl.toHttpUrlOrNull()?.encodedPath.orEmpty()}.",
+                            ),
+                        )
                         return@evaluateJs
                     }
                     if (!state.readerFound) return@evaluateJs
@@ -671,6 +681,32 @@ abstract class EchoManga : KeiSource() {
             if (value.isNotBlank()) return value.trim()
         }
         return ""
+    }
+
+    private fun chapterReaderUrl(pathOrUrl: String): String {
+        val url = absoluteUrl(pathOrUrl).toHttpUrlOrNull()
+            ?: throw IOException("EchoManga: la URL del capítulo no es válida.")
+
+        val segments = url.encodedPath.trim('/').split('/').filter(String::isNotBlank)
+        val readerPath = when {
+            segments.size >= 3 && segments[0] == "leer" -> {
+                "/leer/${segments[1]}/${segments[2]}"
+            }
+
+            // Compatibility with chapter records saved before the /leer/ route fix.
+            segments.size >= 3 && segments[0] == "manga" -> {
+                "/leer/${segments[1]}/${segments[2]}"
+            }
+
+            else -> throw IOException(
+                "EchoManga: no se reconoce la ruta guardada del capítulo: ${url.encodedPath}",
+            )
+        }
+
+        return url.newBuilder()
+            .encodedPath(readerPath)
+            .build()
+            .toString()
     }
 
     private fun absoluteUrl(pathOrUrl: String): String = when {
