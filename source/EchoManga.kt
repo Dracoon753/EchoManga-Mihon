@@ -4,6 +4,7 @@ import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
+import keiyoushi.network.fetch
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
 import keiyoushi.source.model.MangasPage
@@ -28,6 +29,7 @@ import kotlin.time.Instant
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URI
@@ -137,9 +139,15 @@ abstract class EchoManga : KeiSource() {
         }
 
         return imageUrls.mapIndexed { index, imageUrl ->
-            Page(index, chapterUrl, imageUrl)
+            Page(index, url = chapterUrl, imageUrl = imageUrl)
         }
     }
+
+    // EchoManga's image host may require the actual chapter as its Referer.
+    override fun getImageRequest(page: Page): Request =
+        super.getImageRequest(page).newBuilder()
+            .fetch(Fetch.IMAGE.from(page.url))
+            .build()
 
     /**
      * Uses the normal page renderer and scrolls through the reader so lazy-loaded
