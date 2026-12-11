@@ -13,6 +13,11 @@ import keiyoushi.source.model.SManga
 import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.parseAs
+import keiyoushi.utils.runWebView
+import keiyoushi.utils.WebViewTimeoutException
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.Serializable
+import java.io.IOException
 import keiyoushi.utils.tryParse
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -28,6 +33,7 @@ import org.jsoup.nodes.Element
 import java.net.URI
 import java.net.URLEncoder
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * Fuente experimental para EchoManga.
@@ -101,19 +107,98 @@ abstract class EchoManga : KeiSource() {
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val document = fetchDocument(absoluteUrl(chapter.url))
-        val imageUrls = extractReaderImages(document)
+        val chapterUrl = absoluteUrl(chapter.url)
+        val document = fetchDocument(chapterUrl)
+        val directImages = extractReaderImages(document)
+
+        // Some chapters only mount the first page until the reader is scrolled.
+        // Let the site's normal reader render and collect the image URLs visible in its DOM.
+        val renderedImages = try {
+            collectRenderedImages(chapterUrl)
+        } catch (e: WebViewTimeoutException) {
+            if (directImages.isNotEmpty()) {
+                directImages
+            } else {
+                throw IOException(
+                    "EchoManga: el lector no terminó de mostrar sus páginas. " +
+                        "Comprueba que el capítulo se pueda leer en la web.",
+                    e,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        }
+
+        val imageUrls = (renderedImages + directImages)
+            .filter { it.startsWith("https://") || it.startsWith("http://") }
+            .distinct()
 
         if (imageUrls.isEmpty()) {
-            throw IllegalStateException(
-                "EchoManga: no se encontraron imágenes del capítulo. " +
-                    "Es posible que el sitio requiera iniciar sesión en Mihon " +
-                    "o que haya cambiado la estructura de su lector.",
+            throw IOException(
+                "EchoManga: no se encontraron imágenes públicas en el lector. " +
+                    "Puede que el sitio exija completar su validación en la web.",
             )
         }
 
         return imageUrls.mapIndexed { index, imageUrl ->
-            Page(index, imageUrl = imageUrl)
+            Page(index, chapterUrl, imageUrl)
+        }
+    }
+
+    /**
+     * Uses the normal page renderer and scrolls through the reader so lazy-loaded
+     * and virtualized page images have a chance to appear in the DOM.
+     * It only collects direct HTTP(S) image URLs; it does not decode stream data.
+     */
+    private suspend fun collectRenderedImages(chapterUrl: String): List<String> {
+        val expectedHost = baseUrl.toHttpUrlOrNull()?.host
+            ?: throw IOException("EchoManga: host base inválido.")
+
+        var previousCount = -1
+        var stableAtBottom = 0
+
+        return runWebView<List<String>>(timeout = 90.seconds) {
+            domStorageEnabled = true
+            userAgent = headers["User-Agent"] ?: ""
+
+            onReceivedError { request, error ->
+                if (request.isForMainFrame) {
+                    reject(IOException("EchoManga: error al abrir el lector (" + error.errorCode + ")."))
+                }
+            }
+
+            poll(500.milliseconds) {
+                evaluateJs(READER_SCROLL_SCRIPT) { result ->
+                    val state = runCatching {
+                        result.parseAs<String>().parseAs<ReaderScrollState>()
+                    }.getOrNull() ?: return@evaluateJs
+
+                    if (state.host.isNotBlank() && state.host != expectedHost && !state.host.endsWith(".$expectedHost")) {
+                        reject(IOException("EchoManga: el sitio redirigió a una validación externa. Complétala en la web y vuelve a abrir el capítulo."))
+                        return@evaluateJs
+                    }
+
+                    val urls = state.pages
+                        .filter { it.startsWith("https://") || it.startsWith("http://") }
+                        .distinct()
+
+                    if (urls.size > previousCount) {
+                        previousCount = urls.size
+                        stableAtBottom = 0
+                    } else if (state.atBottom) {
+                        stableAtBottom++
+                    } else {
+                        stableAtBottom = 0
+                    }
+
+                    // Wait several polls at the bottom so late lazy-loaded pages are included.
+                    if (state.atBottom && stableAtBottom >= 8 && urls.isNotEmpty()) {
+                        resolve(urls)
+                    }
+                }
+            }
+
+            loadUrl(chapterUrl)
         }
     }
 
@@ -459,6 +544,13 @@ abstract class EchoManga : KeiSource() {
                 )
     }
 
+    @Serializable
+    private data class ReaderScrollState(
+        val host: String = "",
+        val pages: List<String> = emptyList(),
+        val atBottom: Boolean = false,
+    )
+
     private fun firstText(document: Document, vararg selectors: String): String {
         for (selector in selectors) {
             val element = document.selectFirst(selector) ?: continue
@@ -478,6 +570,74 @@ abstract class EchoManga : KeiSource() {
 
         pathOrUrl.startsWith("//") -> "https:$pathOrUrl"
         else -> "${baseUrl.trimEnd('/')}/${pathOrUrl.trimStart('/')}"
+    }
+
+    companion object {
+        private const val READER_SCROLL_SCRIPT = """
+            (function() {
+                const selectors = [
+                    '#reader img', '#chapter-reader img', '.reader img',
+                    '.reader-area img', '.reading-content img',
+                    '.chapter-content img', '.chapter-images img',
+                    '.pages img', 'main img'
+                ];
+                let images = [];
+                for (const selector of selectors) {
+                    const found = Array.from(document.querySelectorAll(selector));
+                    if (found.length > images.length) images = found;
+                }
+                if (!images.length) images = Array.from(document.querySelectorAll('img'));
+
+                const store = window.__echoMangaRenderedPages ||
+                    (window.__echoMangaRenderedPages = []);
+                for (const img of images) {
+                    const candidates = [
+                        img.getAttribute('data-src'),
+                        img.getAttribute('data-lazy-src'),
+                        img.getAttribute('data-original'),
+                        img.getAttribute('data-url'),
+                        img.currentSrc,
+                        img.getAttribute('src')
+                    ];
+                    const src = candidates.find(value =>
+                        value && /^https?:\/\//i.test(value.trim())
+                    );
+                    if (!src) continue;
+
+                    const lower = src.toLowerCase();
+                    if (/\.svg(\?|$)/.test(lower)) continue;
+                    if (/(logo|avatar|banner|placeholder|profile|icon)/.test(lower)) continue;
+
+                    const width = img.naturalWidth || img.width || 0;
+                    const height = img.naturalHeight || img.height || 0;
+                    if ((width > 0 && width < 150) || (height > 0 && height < 150)) continue;
+
+                    if (!store.includes(src)) store.push(src);
+                }
+
+                const root = document.scrollingElement || document.documentElement;
+                const nested = Array.from(document.querySelectorAll(
+                    '#reader, #chapter-reader, .reader, .reader-area, .reading-content, .chapter-content'
+                )).filter(el => el.scrollHeight > el.clientHeight + 120);
+                const scroller = nested.sort((a, b) =>
+                    (b.scrollHeight - b.clientHeight) - (a.scrollHeight - a.clientHeight)
+                )[0] || root;
+
+                const step = Math.max(400, Math.floor((scroller.clientHeight || window.innerHeight) * 0.8));
+                scroller.scrollTop = Math.min(
+                    scroller.scrollTop + step,
+                    Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+                );
+                if (scroller === root) window.scrollTo(0, scroller.scrollTop);
+
+                const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 12;
+                return JSON.stringify({
+                    host: location.hostname,
+                    pages: store.slice(),
+                    atBottom: atBottom
+                });
+            })()
+        """
     }
 
     private fun relativePath(urlOrPath: String): String {
