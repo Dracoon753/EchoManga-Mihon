@@ -58,6 +58,14 @@ jobs:
           test -f src/es/echomanga/src/eu/kanade/tachiyomi/extension/es/echomanga/EchoManga.kt
 
  
+      - name: Generate EchoManga source icon
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet Pillow
+          python3 ../source/generate_icon.py src/es/echomanga/res
+
       - name: Fix code formatting
         working-directory: upstream
         run: ./gradlew :src:es:echomanga:spotlessApply --no-daemon
