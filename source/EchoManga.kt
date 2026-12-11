@@ -181,6 +181,11 @@ abstract class EchoManga : KeiSource() {
                         reject(IOException("EchoManga: el sitio redirigió a una validación externa. Complétala en la web y vuelve a abrir el capítulo."))
                         return@evaluateJs
                     }
+                    if (state.path.isNotBlank() && !state.path.startsWith("/leer/")) {
+                        reject(IOException("EchoManga: la dirección del capítulo terminó fuera del lector (/leer/). Actualiza la lista de capítulos y vuelve a intentarlo."))
+                        return@evaluateJs
+                    }
+                    if (!state.readerFound) return@evaluateJs
 
                     val urls = state.pages
                         .filter { it.startsWith("https://") || it.startsWith("http://") }
@@ -196,7 +201,7 @@ abstract class EchoManga : KeiSource() {
                     }
 
                     // Wait several polls at the bottom so late lazy-loaded pages are included.
-                    if (state.atBottom && stableAtBottom >= 4 && urls.isNotEmpty()) {
+                    if (state.atBottom && stableAtBottom >= 10 && urls.isNotEmpty()) {
                         resolve(urls)
                     }
                 }
@@ -447,6 +452,8 @@ abstract class EchoManga : KeiSource() {
     }
 
     private fun extractReaderImages(document: Document): List<String> {
+        // Never fall back to every image on the page: that can mistake the manga
+        // cover, avatar, or recommendation cards for chapter pages.
         val readerSelectors = listOf(
             "#reader img",
             "#chapter-reader img",
@@ -456,13 +463,17 @@ abstract class EchoManga : KeiSource() {
             ".chapter-content img",
             ".chapter-images img",
             ".pages img",
-            "main img",
+            "[id*=reader] img",
+            "[class*=reader] img",
+            "img[alt^=Page]",
+            "img[data-page-number]",
+            "img[data-page]",
         )
 
-        val selectedImages = readerSelectors.asSequence()
-            .map(document::select)
-            .firstOrNull { it.size >= 2 }
-            ?: document.select("img")
+        val selectedImages = linkedSetOf<Element>()
+        readerSelectors.forEach { selector ->
+            selectedImages.addAll(document.select(selector))
+        }
 
         val imageUrls = linkedSetOf<String>()
 
@@ -635,6 +646,8 @@ abstract class EchoManga : KeiSource() {
     @Serializable
     private data class ReaderScrollState(
         val host: String = "",
+        val path: String = "",
+        val readerFound: Boolean = false,
         val pages: List<String> = emptyList(),
         val atBottom: Boolean = false,
     )
@@ -663,21 +676,45 @@ abstract class EchoManga : KeiSource() {
     companion object {
         private const val READER_SCROLL_SCRIPT = """
             (function() {
-                const selectors = [
-                    '#reader img', '#chapter-reader img', '.reader img',
-                    '.reader-area img', '.reading-content img',
-                    '.chapter-content img', '.chapter-images img',
-                    '.pages img', 'main img'
+                const readerSelectors = [
+                    '#reader', '#chapter-reader', '.reader', '.reader-area',
+                    '.reading-content', '.chapter-content', '.chapter-images',
+                    '.pages', '[id*=reader]', '[class*=reader]'
                 ];
-                let images = [];
-                for (const selector of selectors) {
-                    const found = Array.from(document.querySelectorAll(selector));
-                    if (found.length > images.length) images = found;
+                const roots = [];
+                for (const selector of readerSelectors) {
+                    for (const node of document.querySelectorAll(selector)) {
+                        if (!roots.includes(node)) roots.push(node);
+                    }
                 }
-                if (!images.length) images = Array.from(document.querySelectorAll('img'));
+
+                const pageSelectors = [
+                    'img[alt^="Page"]', 'img[data-page-number]', 'img[data-page]',
+                    'img[class*=page]', 'img[id*=page]'
+                ];
+                const root = roots.sort((a, b) =>
+                    (b.querySelectorAll('img').length + b.querySelectorAll('canvas').length) -
+                    (a.querySelectorAll('img').length + a.querySelectorAll('canvas').length)
+                )[0] || null;
+
+                let images = [];
+                if (root) {
+                    images = Array.from(root.querySelectorAll('img'));
+                } else {
+                    for (const selector of pageSelectors) {
+                        images.push(...document.querySelectorAll(selector));
+                    }
+                }
 
                 const store = window.__echoMangaRenderedPages ||
                     (window.__echoMangaRenderedPages = []);
+                const coverNodes = document.querySelectorAll(
+                    '.summary_image img, .summary-image img, .manga-poster img, .poster img, .wp-post-image, meta[property="og:image"]'
+                );
+                const covers = new Set(Array.from(coverNodes).map(node =>
+                    node.tagName === 'META' ? node.getAttribute('content') : (node.currentSrc || node.src || '')
+                ).filter(Boolean));
+
                 for (const img of images) {
                     const candidates = [
                         img.getAttribute('data-src'),
@@ -690,11 +727,11 @@ abstract class EchoManga : KeiSource() {
                     const src = candidates.find(value =>
                         value && /^https?:\/\//i.test(value.trim())
                     );
-                    if (!src) continue;
+                    if (!src || covers.has(src)) continue;
 
                     const lower = src.toLowerCase();
                     if (/\.svg(\?|$)/.test(lower)) continue;
-                    if (/(logo|avatar|banner|placeholder|profile|icon)/.test(lower)) continue;
+                    if (/(logo|avatar|banner|placeholder|profile|icon|cover-thumbnail)/.test(lower)) continue;
 
                     const width = img.naturalWidth || img.width || 0;
                     const height = img.naturalHeight || img.height || 0;
@@ -703,24 +740,27 @@ abstract class EchoManga : KeiSource() {
                     if (!store.includes(src)) store.push(src);
                 }
 
-                const root = document.scrollingElement || document.documentElement;
-                const nested = Array.from(document.querySelectorAll(
-                    '#reader, #chapter-reader, .reader, .reader-area, .reading-content, .chapter-content'
-                )).filter(el => el.scrollHeight > el.clientHeight + 120);
-                const scroller = nested.sort((a, b) =>
-                    (b.scrollHeight - b.clientHeight) - (a.scrollHeight - a.clientHeight)
-                )[0] || root;
+                const docRoot = document.scrollingElement || document.documentElement;
+                const scrollables = Array.from(document.querySelectorAll('*')).filter(el => {
+                    const style = getComputedStyle(el);
+                    return /(auto|scroll)/.test(style.overflowY) &&
+                        el.scrollHeight > el.clientHeight + 120;
+                });
+                const scroller = scrollables
+                    .filter(el => !root || root.contains(el) || el === root)
+                    .sort((a, b) => (b.scrollHeight - b.clientHeight) - (a.scrollHeight - a.clientHeight))[0]
+                    || (root && root.scrollHeight > root.clientHeight + 120 ? root : docRoot);
 
-                const step = Math.max(400, Math.floor((scroller.clientHeight || window.innerHeight) * 0.8));
-                scroller.scrollTop = Math.min(
-                    scroller.scrollTop + step,
-                    Math.max(0, scroller.scrollHeight - scroller.clientHeight)
-                );
-                if (scroller === root) window.scrollTo(0, scroller.scrollTop);
+                const step = Math.max(350, Math.floor((scroller.clientHeight || window.innerHeight) * 0.75));
+                const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+                scroller.scrollTop = Math.min(scroller.scrollTop + step, maxScroll);
+                if (scroller === docRoot) window.scrollTo(0, scroller.scrollTop);
 
                 const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 12;
                 return JSON.stringify({
                     host: location.hostname,
+                    path: location.pathname,
+                    readerFound: !!root || images.length > 0,
                     pages: store.slice(),
                     atBottom: atBottom
                 });
