@@ -500,17 +500,17 @@ abstract class EchoManga : KeiSource() {
 
     private fun extractMangaCardCover(anchor: Element, card: Element?): String {
         val containers = mutableListOf<Element>()
-        containers += anchor
+        containers.add(anchor)
 
         var parent = anchor.parent()
         var depth = 0
         while (parent != null && depth < 5) {
-            if (!containers.contains(parent)) containers += parent
+            if (!containers.contains(parent)) containers.add(parent)
             if (card != null && parent == card) break
             parent = parent.parent()
             depth++
         }
-        if (card != null && !containers.contains(card)) containers += card
+        if (card != null && !containers.contains(card)) containers.add(card)
 
         val imageSelectors = listOf(
             "img",
