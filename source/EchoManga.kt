@@ -278,11 +278,16 @@ abstract class EchoManga : KeiSource() {
 
             items.forEach { value ->
                 val item = value as? JsonObject ?: return@forEach
-                val rawUrl = (item["url"] as? JsonPrimitive)?.contentOrNull ?: return@forEach
-                val chapterPath = relativePath(rawUrl)
-                if (!chapterPath.startsWith("/manga/$mangaSlug/")) return@forEach
-
+                // The API's "url" field points to the manga-facing path.
+                // EchoManga's actual reader route is /leer/{manga}/{chapter}.
                 val chapterSlug = (item["slug"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                    .ifBlank {
+                        val rawUrl = (item["url"] as? JsonPrimitive)?.contentOrNull ?: return@forEach
+                        relativePath(rawUrl).substringAfterLast('/')
+                    }
+                if (chapterSlug.isBlank() || !chapterSlug.matches(Regex("[A-Za-z0-9._-]+"))) return@forEach
+                val chapterPath = "/leer/$mangaSlug/$chapterSlug"
+
                 val chapterName = (item["name"] as? JsonPrimitive)?.contentOrNull
                 val chapterNumber = (item["chapterNumber"] as? JsonPrimitive)
                     ?.contentOrNull
