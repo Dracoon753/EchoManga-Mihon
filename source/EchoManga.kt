@@ -161,7 +161,7 @@ abstract class EchoManga : KeiSource() {
         var previousCount = -1
         var stableAtBottom = 0
 
-        return runWebView<List<String>>(timeout = 45.seconds) {
+        return runWebView<List<String>>(timeout = 25.seconds) {
             domStorageEnabled = true
             userAgent = headers["User-Agent"] ?: ""
 
@@ -200,7 +200,14 @@ abstract class EchoManga : KeiSource() {
                         stableAtBottom = 0
                     }
 
-                    // Wait several polls at the bottom so late lazy-loaded pages are included.
+                    // Canvas-only readers do not expose downloadable page URLs to Mihon.
+                    // Report this distinctly instead of waiting for the full WebView timeout.
+                    if (state.atBottom && stableAtBottom >= 6 && urls.size <= 1 && state.canvasCount > 0) {
+                        reject(IOException("EchoManga: el lector dibuja las páginas en canvas y no publica URLs de imagen que Mihon pueda descargar."))
+                        return@evaluateJs
+                    }
+
+                    // Wait for the page count to settle before accepting the rendered list.
                     if (state.atBottom && stableAtBottom >= 10 && urls.isNotEmpty()) {
                         resolve(urls)
                     }
@@ -648,6 +655,7 @@ abstract class EchoManga : KeiSource() {
         val host: String = "",
         val path: String = "",
         val readerFound: Boolean = false,
+        val canvasCount: Int = 0,
         val pages: List<String> = emptyList(),
         val atBottom: Boolean = false,
     )
@@ -757,10 +765,16 @@ abstract class EchoManga : KeiSource() {
                 if (scroller === docRoot) window.scrollTo(0, scroller.scrollTop);
 
                 const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 12;
+                const canvasNodes = root ? root.querySelectorAll('canvas') : document.querySelectorAll('canvas');
+                const canvasCount = Array.from(canvasNodes).filter(canvas =>
+                    (canvas.width || canvas.clientWidth) >= 150 &&
+                    (canvas.height || canvas.clientHeight) >= 150
+                ).length;
                 return JSON.stringify({
                     host: location.hostname,
                     path: location.pathname,
-                    readerFound: !!root || images.length > 0,
+                    readerFound: !!root || images.length > 0 || canvasCount > 0,
+                    canvasCount: canvasCount,
                     pages: store.slice(),
                     atBottom: atBottom
                 });
