@@ -108,28 +108,24 @@ abstract class EchoManga : KeiSource() {
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val chapterUrl = absoluteUrl(chapter.url)
-        val document = fetchDocument(chapterUrl)
-        val directImages = extractReaderImages(document)
 
-        // Some chapters only mount the first page until the reader is scrolled.
-        // Let the site's normal reader render and collect the image URLs visible in its DOM.
+        // Prefer the site's rendered reader. The static HTML request is only a
+        // fallback, avoiding a second full chapter load on the normal path.
         val renderedImages = try {
             collectRenderedImages(chapterUrl)
         } catch (e: WebViewTimeoutException) {
-            if (directImages.isNotEmpty()) {
-                directImages
-            } else {
-                throw IOException(
-                    "EchoManga: el lector no terminó de mostrar sus páginas. " +
-                        "Comprueba que el capítulo se pueda leer en la web.",
-                    e,
-                )
-            }
+            emptyList()
         } catch (e: CancellationException) {
             throw e
         }
 
-        val imageUrls = (renderedImages + directImages)
+        val imageUrls = (
+            if (renderedImages.isNotEmpty()) {
+                renderedImages
+            } else {
+                extractReaderImages(fetchDocument(chapterUrl))
+            }
+            )
             .filter { it.startsWith("https://") || it.startsWith("http://") }
             .distinct()
 
@@ -157,7 +153,7 @@ abstract class EchoManga : KeiSource() {
         var previousCount = -1
         var stableAtBottom = 0
 
-        return runWebView<List<String>>(timeout = 90.seconds) {
+        return runWebView<List<String>>(timeout = 45.seconds) {
             domStorageEnabled = true
             userAgent = headers["User-Agent"] ?: ""
 
@@ -167,7 +163,7 @@ abstract class EchoManga : KeiSource() {
                 }
             }
 
-            poll(500.milliseconds) {
+            poll(300.milliseconds) {
                 evaluateJs(READER_SCROLL_SCRIPT) { result ->
                     val state = runCatching {
                         result.parseAs<String>().parseAs<ReaderScrollState>()
@@ -192,7 +188,7 @@ abstract class EchoManga : KeiSource() {
                     }
 
                     // Wait several polls at the bottom so late lazy-loaded pages are included.
-                    if (state.atBottom && stableAtBottom >= 8 && urls.isNotEmpty()) {
+                    if (state.atBottom && stableAtBottom >= 4 && urls.isNotEmpty()) {
                         resolve(urls)
                     }
                 }
@@ -226,7 +222,7 @@ abstract class EchoManga : KeiSource() {
                 card?.text().orEmpty(),
             ).firstOrNull { it.isNotBlank() } ?: continue
 
-            val coverUrl = image?.let(::imageAttributeUrl).orEmpty()
+            val coverUrl = extractMangaCardCover(anchor, card)
             mangasByUrl.putIfAbsent(
                 path,
                 SManga(
@@ -264,15 +260,25 @@ abstract class EchoManga : KeiSource() {
             )
         }
 
-        val coverElement = document.selectFirst(
-            ".summary_image img, .summary-image img, .manga-poster img, " +
-                ".poster img, .wp-post-image, meta[property=og:image]",
+        val coverSelectors = listOf(
+            "meta[property=og:image]",
+            "meta[name=twitter:image]",
+            "meta[property=og:image:secure_url]",
+            ".summary_image img",
+            ".summary-image img",
+            ".manga-poster img",
+            ".poster img",
+            "[class*=cover] img",
+            "[class*=poster] img",
+            ".wp-post-image",
+            "main img",
+            "[style*=background-image]",
         )
-        val coverUrl = if (coverElement?.tagName() == "meta") {
-            coverElement.attr("content")
-        } else {
-            coverElement?.let(::imageAttributeUrl).orEmpty()
-        }
+        val coverUrl = coverSelectors.asSequence()
+            .mapNotNull(document::selectFirst)
+            .map(::imageAttributeUrl)
+            .firstOrNull(String::isNotBlank)
+            .orEmpty()
 
         val description = firstText(
             document,
@@ -492,13 +498,72 @@ abstract class EchoManga : KeiSource() {
         return imageUrls.toList()
     }
 
+    private fun extractMangaCardCover(anchor: Element, card: Element?): String {
+        val containers = mutableListOf<Element>()
+        containers += anchor
+
+        var parent = anchor.parent()
+        var depth = 0
+        while (parent != null && depth < 5) {
+            if (!containers.contains(parent)) containers += parent
+            if (card != null && parent == card) break
+            parent = parent.parent()
+            depth++
+        }
+        if (card != null && !containers.contains(card)) containers += card
+
+        val imageSelectors = listOf(
+            "img",
+            "picture source",
+            "source[srcset]",
+            "[data-cover]",
+            "[data-poster]",
+            "[data-thumbnail]",
+            "[data-background]",
+            "[data-bg]",
+            "[style*=background-image]",
+        )
+        val excludedTerms = listOf("logo", "avatar", "banner", "profile", "icon", "placeholder")
+
+        for (container in containers) {
+            for (selector in imageSelectors) {
+                val elements = container.select(selector)
+                for (element in elements) {
+                    val url = imageAttributeUrl(element)
+                    if (url.isBlank()) continue
+
+                    val searchable = url + " " + element.attr("alt") + " " +
+                        element.attr("class") + " " + element.attr("id").lowercase()
+                    if (excludedTerms.any { searchable.contains(it, ignoreCase = true) }) continue
+                    return url
+                }
+            }
+        }
+
+        return ""
+    }
+
     private fun imageAttributeUrl(image: Element): String {
+        if (image.tagName() == "meta") {
+            val content = image.attr("content").trim()
+            if (content.startsWith("http://", true) || content.startsWith("https://", true)) {
+                return content
+            }
+        }
+
         val attributes = listOf(
-            "data-src",
-            "data-lazy-src",
+            "data-cover",
+            "data-poster",
+            "data-thumbnail",
             "data-original",
+            "data-lazy-src",
+            "data-src",
             "data-url",
+            "data-image",
+            "data-background",
+            "data-bg",
             "src",
+            "content",
         )
 
         for (attribute in attributes) {
@@ -522,11 +587,26 @@ abstract class EchoManga : KeiSource() {
         val candidate = srcset.split(',')
             .map { it.trim().substringBefore(' ') }
             .lastOrNull { it.isNotBlank() }
+        if (candidate != null) {
+            val resolved = runCatching {
+                URI(image.baseUri()).resolve(candidate).toString()
+            }.getOrDefault(candidate)
+            if (resolved.isNotBlank()) return resolved
+        }
 
-        return candidate?.let {
-            runCatching { URI(image.baseUri()).resolve(it).toString() }
-                .getOrDefault(it)
-        }.orEmpty()
+        val background = Regex("""url\(['"]?(.*?)['"]?\)""")
+            .find(image.attr("style"))
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.trim()
+            .orEmpty()
+        if (background.isNotBlank()) {
+            return runCatching {
+                URI(image.baseUri()).resolve(background).toString()
+            }.getOrDefault(background)
+        }
+
+        return ""
     }
 
     private fun looksLikePageImage(url: String): Boolean {
