@@ -264,8 +264,7 @@ abstract class EchoManga : KeiSource() {
 
     override fun getImageRequest(page: Page): Request {
         val imageUrl = page.imageUrl ?: page.url
-            ?: throw IllegalStateException("EchoManga: página sin URL de imagen.")
-        val referer = page.url?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        val referer = page.url.takeIf { it.startsWith("http://") || it.startsWith("https://") }
             ?: "$baseUrl/"
         return Request.Builder()
             .url(imageUrl)
@@ -937,7 +936,7 @@ abstract class EchoManga : KeiSource() {
                 }
                 function isNoiseImage(el, url){
                     var text = (url + ' ' + (el.alt || '') + ' ' + (el.className || '') + ' ' + (el.id || '')).toLowerCase();
-                    return /(logo|avatar|banner|profile|icon|placeholder|discord|google|cover-thumbnail)/.test(text) || /\\.svg([?#]|$)/i.test(url);
+                    return /(logo|avatar|banner|profile|icon|placeholder|discord|google|cover-thumbnail)/.test(text) || /\.svg([?#]|$)/i.test(url);
                 }
                 function dataUriFromBlobUrl(url){
                     return fetch(url).then(function(response){ return response.blob(); }).then(function(blob){
