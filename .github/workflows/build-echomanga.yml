@@ -6,6 +6,7 @@ on:
     paths:
       - 'EchoManga-Mihon-ci.zip'
       - '.github/workflows/build-echomanga.yml'
+      - 'source/**'
 
 permissions:
   contents: read
@@ -52,7 +53,9 @@ jobs:
           mkdir -p src/es
           rm -rf src/es/echomanga
           cp -R "../$PROJECT_DIR/echomanga-extension/src/es/echomanga" src/es/echomanga
+          cp ../source/EchoManga.kt src/es/echomanga/src/eu/kanade/tachiyomi/extension/es/echomanga/EchoManga.kt
           test -f src/es/echomanga/build.gradle.kts
+          test -f src/es/echomanga/src/eu/kanade/tachiyomi/extension/es/echomanga/EchoManga.kt
 
  
       - name: Fix code formatting
