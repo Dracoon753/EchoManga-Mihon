@@ -1,5 +1,7 @@
 package eu.kanade.tachiyomi.extension.es.echomanga
 
+// Reader capture: canvas pages, binary stream diagnostics and in-app Cutty verification.
+
 import android.util.Base64
 import keiyoushi.utils.applicationContext
 import keiyoushi.utils.runWebView
